@@ -57,6 +57,30 @@ HTTP runs through `/v1/audio/speech` (same payload as the Luna client):
 The service process reported about 28,151 MiB GPU memory in use with Basalt and
 the TTS model both loaded (32,607 MiB total).
 
+## Streaming output (v0.2)
+
+The streaming API was measured on the same machine after the non-streaming
+warm-up. Each row is a separate sampled take, so audio durations differ.
+
+| `chunk_size` | First chunk | Total wall time | Audio | Chunks | RTF |
+|---:|---:|---:|---:|---:|---:|
+| 12 | 0.364 s | 0.977 s | 3.20 s | 4 | 3.28 |
+| 8 | 0.281 s | 0.871 s | 2.72 s | 5 | 3.12 |
+| 4 | 0.170 s | 1.174 s | 3.52 s | 11 | 3.00 |
+
+HTTP streaming test via `requests.iter_content(32 * 1024)` (the same call Luna's
+`TTSResult` uses):
+
+- HTTP headers and first chunk at **0.205 s**
+- Luna's `NativeUtils.bass_stream_handle_create` accepted the first chunk and
+  `bass_handle_play(..., 0.0)` returned `True`
+- all subsequent chunks were accepted by `bass_stream_push_data`
+- final chunk arrived at 1.384 s for a 157 KB audio stream
+
+The BASS compatibility test was also run independently with 4 KB, 16 KB, and
+32 KB first chunks using an open-ended WAV header (data size placeholder
+`0x7FFFFFF0`); all returned valid stream handles and `isplaying=True`.
+
 ## Notes
 
 - RTF here is `audio duration / generation wall time`; > 1.0 is faster than
@@ -71,3 +95,6 @@ the TTS model both loaded (32,607 MiB total).
   `docs/samples/triton-lowtemp.wav` are short A/B listening samples made with
   the same style profile. They are intentionally not included in performance
   measurements.
+- `docs/samples/streaming-lowtemp.wav` is a streaming take for listening;
+  durations/voice randomness make it a qualitative comparison with the
+  non-streaming samples.

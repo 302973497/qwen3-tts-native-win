@@ -12,16 +12,18 @@ import argparse
 import io
 import json
 import os
+import struct
 import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+import numpy as np
 import soundfile as sf
 import torch
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(BASE, "models", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
@@ -88,6 +90,20 @@ def extra_generation_args(req: dict) -> dict:
         except (TypeError, ValueError):
             raise ValueError("invalid %s: %r" % (key, value))
     return out
+
+
+def wav_stream_header(sample_rate: int, channels: int = 1, bits: int = 16) -> bytes:
+    """WAV header for an open-ended PCM stream (data size unknown)."""
+    data_size = 0x7FFFFFF0
+    block_align = channels * bits // 8
+    return (
+        b"RIFF"
+        + struct.pack("<I", data_size + 36)
+        + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, channels, sample_rate, sample_rate * block_align, block_align, bits)
+        + b"data"
+        + struct.pack("<I", data_size)
+    )
 
 
 class TritonBackend:
@@ -226,11 +242,94 @@ class TritonBackend:
         sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
         return buf.getvalue(), sr, len(wav) / sr
 
+    def iter_synthesize(
+        self,
+        text: str,
+        voice: str | None,
+        language: str | None = None,
+        instruct_override: str | None = None,
+        speed: float | None = None,
+        gen_kwargs: dict | None = None,
+        seed: int | None = None,
+        chunk_size: int = 4,
+    ):
+        """Yield WAV bytes as the model generates audio.
+
+        The first yielded item contains the stream header; subsequent items
+        are raw PCM16 data.  ``speed`` adjustments fall back to a complete
+        buffered WAV because time-stretching is currently done after
+        generation.
+        """
+        data = self.profiles()
+        default_voice = data.get("default_voice", "")
+        aliases = data.get("aliases") or {}
+        requested = (voice or default_voice or "").strip()
+        requested = aliases.get(requested, requested)
+        voices = data.get("voices") or {}
+        if requested not in voices:
+            raise ValueError(
+                "unknown voice %r; available: %s" % (requested, ", ".join(voices.keys()))
+            )
+        profile = voices[requested]
+        instruct = instruct_override or profile.get("instruct") or ""
+        language = language or data.get("language") or "Chinese"
+        if self.model is None:
+            raise RuntimeError("model is not loaded")
+        gen_kwargs = gen_kwargs or {}
+        if seed is not None:
+            try:
+                seed = int(seed)
+            except (TypeError, ValueError):
+                raise ValueError("invalid seed: %r" % (seed,))
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+
+        try:
+            speed_factor = float(speed) if speed is not None else 1.0
+        except (TypeError, ValueError):
+            speed_factor = 1.0
+        speed_factor = max(0.5, min(2.0, speed_factor))
+        if abs(speed_factor - 1.0) > 0.01:
+            wav_bytes, _, _ = self.synthesize(
+                text=text,
+                voice=requested,
+                language=language,
+                instruct_override=instruct_override,
+                speed=speed,
+                gen_kwargs=gen_kwargs,
+                seed=seed,
+            )
+            yield wav_bytes
+            return
+
+        call_kwargs = {key: gen_kwargs[key] for key in MAIN_GEN_KEYS if key in gen_kwargs}
+        with self.lock:
+            generator = self.model.generate_voice_design_streaming(
+                text=text,
+                language=language,
+                instruct=instruct,
+                chunk_size=max(1, int(chunk_size)),
+                **call_kwargs,
+            )
+            header_written = False
+            for audio, sr, _timing in generator:
+                samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+                pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                if not header_written:
+                    yield wav_stream_header(int(sr)) + pcm
+                    header_written = True
+                else:
+                    yield pcm
+            if not header_written:
+                yield wav_stream_header(24000)
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "Qwen3TTS-NativeWin/0.1.0"
+    server_version = "Qwen3TTS-NativeWin/0.2.0"
     backend: TritonBackend | None = None
+    streaming_default = False
 
     def log_message(self, fmt, *args):
         print("[%s] %s" % (time.strftime("%H:%M:%S"), fmt % args), flush=True)
@@ -246,6 +345,29 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self._send(code, body, "application/json; charset=utf-8")
+
+    def _send_stream(self, chunks):
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
+                self.wfile.write(chunk)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except Exception:
+                pass
 
     def _route(self):
         path = urlparse(self.path).path
@@ -314,6 +436,46 @@ class Handler(BaseHTTPRequestHandler):
             voice = req.get("voice")
             t0 = time.time()
             gen_kwargs = extra_generation_args(req)
+            stream_mode = self.streaming_default
+            if req.get("stream") is not None:
+                value = req.get("stream")
+                if isinstance(value, str):
+                    stream_mode = value.strip().lower() in ("1", "true", "yes", "on")
+                else:
+                    stream_mode = bool(value)
+            if stream_mode:
+                iterator = self.backend.iter_synthesize(
+                    text=text,
+                    voice=voice,
+                    language=req.get("language"),
+                    instruct_override=req.get("instruct"),
+                    speed=req.get("speed"),
+                    gen_kwargs=gen_kwargs,
+                    seed=req.get("seed"),
+                    chunk_size=getattr(self.backend, "stream_chunk_size", 4),
+                )
+                # Pull the first chunk before committing to a 200 response so
+                # voice/argument errors can still be reported as JSON.
+                first_chunk = next(iterator)
+                first_latency = time.time() - t0
+                print(
+                    "[%s] streaming voice=%s first_chunk=%.2fs extra=%s text_len=%d"
+                    % (
+                        time.strftime("%H:%M:%S"),
+                        voice,
+                        first_latency,
+                        ",".join(sorted(gen_kwargs)) or "-",
+                        len(text),
+                    ),
+                    flush=True,
+                )
+
+                def all_chunks():
+                    yield first_chunk
+                    yield from iterator
+
+                self._send_stream(all_chunks())
+                return
             wav_bytes, sr, duration = self.backend.synthesize(
                 text=text,
                 voice=voice,
@@ -352,12 +514,16 @@ def main():
     ap.add_argument("--voices", default=DEFAULT_VOICES)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    ap.add_argument("--stream", action="store_true", help="stream audio chunks from /v1/audio/speech")
+    ap.add_argument("--stream-chunk-size", type=int, default=4, help="codec frames per streaming chunk (default: 4)")
     args = ap.parse_args()
 
     backend = TritonBackend(args.model, args.device, args.dtype, args.voices)
+    backend.stream_chunk_size = args.stream_chunk_size
     backend.load()
 
     Handler.backend = backend
+    Handler.streaming_default = args.stream
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     print("", flush=True)
@@ -365,6 +531,7 @@ def main():
     print("  Engine   : %s" % ENGINE_NAME, flush=True)
     print("  Base URL : http://%s:%d" % (args.host, args.port), flush=True)
     print("  Endpoint : POST /v1/audio/speech", flush=True)
+    print("  Streaming: %s (chunk_size=%d)" % ("on" if args.stream else "off (send stream:true per request)", args.stream_chunk_size), flush=True)
     print("  Voices   : %s" % ", ".join(backend.profiles().get("voices", {}).keys()), flush=True)
     print("  Health   : GET /health", flush=True)
     print("Press Ctrl+C to stop.", flush=True)

@@ -30,6 +30,7 @@
 试听（同一个“色气系少女”音色、同一句台词）：
 
 - [新后端：Triton + CUDA Graph](docs/samples/triton-lowtemp.wav)
+- [新后端：流式生成试听](docs/samples/streaming-lowtemp.wav)
 - [旧后端：官方 qwen-tts](docs/samples/official-lowtemp.wav)
 
 ## 特性
@@ -37,6 +38,7 @@
 - Windows 11 原生，无需 WSL2 / Docker
 - Triton kernel fusion（RMSNorm、SwiGLU、M-RoPE、Norm+Residual）
 - CUDA Graph 捕获 talker 与 code predictor 解码
+- 真流式音频输出（chunked WAV）；LunaTranslator 客户端可边收边播
 - OpenAI 兼容接口，可直接给 LunaTranslator 的“大模型通用接口”使用
 - `voices.json` 保存 12 个示例声线；`instruct` 即 VoiceDesign 描述，修改后无需重启
 - 支持 Luna 的语速滑块（服务端用 librosa 做 0.5～2.0 倍保持音高的时间拉伸）
@@ -114,7 +116,7 @@ modelscope download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --local-dir models\Qwen
 
 ## LunaTranslator 配置
 
-1. 先运行 `start.bat`，确认服务地址为 `http://127.0.0.1:8010`。
+1. 先运行 `start.bat`，确认服务地址为 `http://127.0.0.1:8010`（默认已开启流式输出）。
 2. 打开 Luna 的 **语音合成 → 引擎 → 在线 → 大模型通用接口**。
 3. 配置：
 
@@ -149,6 +151,26 @@ modelscope download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --local-dir models\Qwen
 ```
 
 返回 24 kHz、16-bit PCM WAV。
+
+### 流式输出
+
+`start.bat` 默认以 `--stream --stream-chunk-size 4` 启动，`/v1/audio/speech` 会使用
+`Transfer-Encoding: chunked` 返回没有固定长度的 WAV 流。LunaTranslator 的
+`chatgpttts` 客户端本来就以 `stream=True` 请求，并通过 BASS 的流式接口播放，
+因此不需要修改 Luna。
+
+实测（RTX 5090 D、低温柔性参数）：第一块音频约在 **0.20 秒**到达，而整段完整生成
+原来约需 0.90 秒；代价是分块解码会让整段完成时间略长（约 1.3～1.4 秒）。流式下
+`chunk_size` 越小首声越快，默认 4；可用 `--stream-chunk-size 8` 在首声与总耗时之间
+取平衡。若不需要流式，去掉启动参数 `--stream` 即可，或请求体传 `"stream": false`。
+
+注意：
+
+- 流式返回使用“数据长度未知”的 WAV 头；Luna 的 BASS 播放器可以接受，但部分只支持
+  普通完整 WAV 的客户端可能无法正确读取。
+- `speed` 不是 1.0（例如使用 Luna 语速滑块）时会自动退回“整段生成后再时间拉伸”的
+  非流式路径，避免在流中做时间拉伸。
+- `chunk_size` 变小时，首声更快但分块解码开销略增。
 
 ## 参数说明
 
@@ -191,7 +213,7 @@ VoiceDesign 是按描述生成声音，**同一角色每次生成的音色可能
 ## 限制与说明
 
 - 本服务只实现 VoiceDesign 模式；使用 Base/CustomVoice 模型需要自己调整 `server.py` 的生成调用。
-- 服务返回完整 WAV，没有实现真正的流式边生成边返回。`faster-qwen3-tts` / `qwen3-tts-triton` 本身有 streaming 接口，可以后续扩展。
+- 流式输出使用开放长度的 WAV 头；Luna/BASS 已验证可播，非流式 WAV 仍是完整文件。
 - 当前只验证了 **Windows 11 + RTX 5090 D + Python 3.12 + CUDA 12.8**；其他平台/显卡未验证。
 - 该组合依赖第三方生态：
   - `triton-windows` 是 Windows 社区支持分支，不是官方 Triton 的 Windows 发行版；
@@ -226,7 +248,7 @@ VoiceDesign 是按描述生成声音，**同一角色每次生成的音色可能
 
 ## English summary
 
-This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses `faster-qwen3-tts` for CUDA Graph capture plus `qwen3-tts-triton` for Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend.
+This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses `faster-qwen3-tts` for CUDA Graph capture plus `qwen3-tts-triton` for Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend. The default launcher uses chunked WAV streaming; Luna's BASS player starts playback after the first chunk.
 
 Models, Python environments, and third-party binaries are not bundled. See the Chinese sections above for installation, API, and limitations.
 
