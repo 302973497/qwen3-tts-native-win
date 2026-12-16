@@ -358,6 +358,8 @@ http://127.0.0.1:8010/ui
 - [faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts) — CUDA Graph 推理
 - [triton-windows](https://github.com/triton-lang/triton-windows)
 
+同时感谢 [LunaTranslator](https://github.com/HIllya51/LunaTranslator) — 开源视觉小说翻译器，本项目 TTS 服务的目标客户端（[官方文档](https://docs.lunatranslator.org/zh/README.html)）。
+
 更完整的第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## English summary
