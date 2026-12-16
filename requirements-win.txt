@@ -1,0 +1,13 @@
+# Tested on Windows 11 + RTX 5090 D + Python 3.12.14.
+# Install PyTorch/torchaudio FIRST from the cu128 index, then run:
+#   python -m pip install -r requirements-win.txt
+#   python -m pip install qwen3-tts-triton==0.3.0 --no-deps
+#
+# Do not switch faster-qwen3-tts to 0.5.x for this project: it moved to
+# qwen-tts-hf + Transformers 5, which conflicts with qwen3-tts-triton 0.3.0.
+qwen-tts==0.1.1
+transformers==4.57.3
+accelerate==1.12.0
+huggingface-hub==0.36.2
+triton-windows==3.5.1.post24
+faster-qwen3-tts==0.2.6

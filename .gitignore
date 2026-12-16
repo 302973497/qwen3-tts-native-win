@@ -1,0 +1,17 @@
+# Local environments and model weights must never be committed.
+.venv/
+venv/
+triton-venv/
+python/
+sox/
+models/
+samples/
+triton-samples/
+output/
+__pycache__/
+*.py[cod]
+*.log
+*.bak
+*.bak-*
+.DS_Store
+Thumbs.db

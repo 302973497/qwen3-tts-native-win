@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""OpenAI-compatible Qwen3-TTS VoiceDesign server with native Windows acceleration.
+
+Backend: faster-qwen3-tts (CUDA Graph) + qwen3-tts-triton (Triton kernels).
+The code path is intended for Windows 11 with an NVIDIA GPU and a CUDA 12.8
+PyTorch build.  It also works on Linux if the same packages are installed,
+but the native-Windows setup is what this repository documents.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+import soundfile as sf
+import torch
+
+__version__ = "0.1.0"
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_MODEL = os.path.join(BASE, "models", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+DEFAULT_VOICES = os.path.join(BASE, "voices.json")
+ENGINE_NAME = "faster-qwen3-tts + qwen3-tts-triton (CUDA Graph + Triton)"
+
+# The same low-temperature defaults used for the Windows benchmarks.
+# The sub-talker (code predictor) values are baked into the CUDA graph at
+# startup; the main talker values can still be overridden per request.
+DEFAULT_GEN_KWARGS = {
+    "do_sample": True,
+    "temperature": 0.65,
+    "top_p": 0.9,
+    "top_k": 50,
+    "repetition_penalty": 1.05,
+    "max_new_tokens": 2048,
+    "subtalker_dosample": True,
+    "subtalker_temperature": 0.65,
+    "subtalker_top_p": 0.9,
+    "subtalker_top_k": 50,
+}
+MAIN_GEN_KEYS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "repetition_penalty",
+    "do_sample",
+    "max_new_tokens",
+)
+BOOL_KEYS = {"do_sample"}
+INT_KEYS = {"top_k", "max_new_tokens", "subtalker_top_k"}
+FLOAT_KEYS = {
+    "temperature",
+    "top_p",
+    "repetition_penalty",
+    "subtalker_top_p",
+    "subtalker_temperature",
+}
+
+
+def extra_generation_args(req: dict) -> dict:
+    """Read optional model controls from the request body.
+
+    LunaTranslator's TTS "Other params" (其他参数) are merged into the request
+    JSON by the "OpenAI-compatible TTS" client.  Only the main talker controls
+    are applied to CUDA-graph-backed generation; sub-talker values are read
+    from DEFAULT_GEN_KWARGS when the predictor graph is captured.
+    """
+    out = dict(DEFAULT_GEN_KWARGS)
+    for key in BOOL_KEYS | INT_KEYS | FLOAT_KEYS:
+        if key not in req or req[key] is None:
+            continue
+        value = req[key]
+        try:
+            if key in BOOL_KEYS:
+                if isinstance(value, str):
+                    out[key] = value.strip().lower() in ("1", "true", "yes", "on")
+                else:
+                    out[key] = bool(value)
+            elif key in INT_KEYS:
+                out[key] = int(float(value))
+            else:
+                out[key] = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("invalid %s: %r" % (key, value))
+    return out
+
+
+class TritonBackend:
+    def __init__(self, model_dir: str, device: str, dtype_name: str, voices_path: str):
+        self.model_dir = model_dir
+        self.voices_path = voices_path
+        self.device = device
+        self.dtype_name = dtype_name
+        self.lock = threading.Lock()
+        self.model = None
+        self.runner = None
+
+    def load(self) -> None:
+        from qwen3_tts_triton import TritonFasterRunner
+
+        dtype_map = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
+        print("Loading optimized Qwen3-TTS (Triton + CUDA Graph):", self.model_dir, flush=True)
+        t0 = time.time()
+        self.runner = TritonFasterRunner(
+            device=self.device,
+            model_id=self.model_dir,
+            dtype=dtype_map[self.dtype_name],
+        )
+        self.runner.load_model()
+
+        # The official low-temperature profile also lowered the code
+        # predictor's sampling temperature/top-p.  In the CUDA-graph path
+        # those values are fixed when the predictor graph is captured.
+        try:
+            predictor_graph = self.runner.model.predictor_graph
+            predictor_graph.do_sample = bool(DEFAULT_GEN_KWARGS["subtalker_dosample"])
+            predictor_graph.temperature = float(DEFAULT_GEN_KWARGS["subtalker_temperature"])
+            predictor_graph.top_p = float(DEFAULT_GEN_KWARGS["subtalker_top_p"])
+            predictor_graph.top_k = int(DEFAULT_GEN_KWARGS["subtalker_top_k"])
+            print(
+                "Predictor sampling: do_sample=%s temperature=%s top_p=%s top_k=%s"
+                % (
+                    predictor_graph.do_sample,
+                    predictor_graph.temperature,
+                    predictor_graph.top_p,
+                    predictor_graph.top_k,
+                ),
+                flush=True,
+            )
+        except AttributeError:
+            print("Warning: predictor_graph not found; using faster-qwen3-tts defaults", flush=True)
+
+        self.model = self.runner.model
+        print("Model loaded in %.1fs on %s" % (time.time() - t0, self.device), flush=True)
+
+        # First generation compiles Triton kernels and captures CUDA graphs.
+        # Do that now so the first real request is already fast.
+        try:
+            data = self.profiles()
+            voices = data.get("voices") or {}
+            default_voice = data.get("default_voice") or next(iter(voices), "")
+            instruct = (voices.get(default_voice) or {}).get("instruct", "")
+            language = data.get("language") or "Chinese"
+            t0 = time.time()
+            self.model.generate_voice_design(
+                text="你好。",
+                instruct=instruct,
+                language=language,
+                temperature=float(DEFAULT_GEN_KWARGS["temperature"]),
+                top_p=float(DEFAULT_GEN_KWARGS["top_p"]),
+                top_k=int(DEFAULT_GEN_KWARGS["top_k"]),
+                repetition_penalty=float(DEFAULT_GEN_KWARGS["repetition_penalty"]),
+                do_sample=bool(DEFAULT_GEN_KWARGS["do_sample"]),
+                max_new_tokens=64,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            print("Warm-up (Triton compile + CUDA graph capture) took %.1fs" % (time.time() - t0), flush=True)
+        except Exception:
+            traceback.print_exc()
+            print("Warning: warm-up failed; the first real request may be slow", flush=True)
+
+    def profiles(self) -> dict:
+        with open(self.voices_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str | None,
+        language: str | None = None,
+        instruct_override: str | None = None,
+        speed: float | None = None,
+        gen_kwargs: dict | None = None,
+        seed: int | None = None,
+    ):
+        data = self.profiles()
+        default_voice = data.get("default_voice", "")
+        aliases = data.get("aliases") or {}
+        requested = (voice or default_voice or "").strip()
+        requested = aliases.get(requested, requested)
+        voices = data.get("voices") or {}
+        if requested not in voices:
+            raise ValueError(
+                "unknown voice %r; available: %s" % (requested, ", ".join(voices.keys()))
+            )
+        profile = voices[requested]
+        instruct = instruct_override or profile.get("instruct") or ""
+        language = language or data.get("language") or "Chinese"
+        if self.model is None:
+            raise RuntimeError("model is not loaded")
+        gen_kwargs = gen_kwargs or {}
+        if seed is not None:
+            try:
+                seed = int(seed)
+            except (TypeError, ValueError):
+                raise ValueError("invalid seed: %r" % (seed,))
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+
+        call_kwargs = {key: gen_kwargs[key] for key in MAIN_GEN_KEYS if key in gen_kwargs}
+        with self.lock:
+            wavs, sr = self.model.generate_voice_design(
+                text=text,
+                language=language,
+                instruct=instruct,
+                **call_kwargs,
+            )
+        wav = wavs[0]
+        try:
+            speed_factor = float(speed) if speed is not None else 1.0
+        except (TypeError, ValueError):
+            speed_factor = 1.0
+        speed_factor = max(0.5, min(2.0, speed_factor))
+        if abs(speed_factor - 1.0) > 0.01:
+            import librosa
+
+            wav = librosa.effects.time_stretch(wav.astype("float32"), rate=speed_factor)
+        buf = io.BytesIO()
+        sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
+        return buf.getvalue(), sr, len(wav) / sr
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "Qwen3TTS-NativeWin/0.1.0"
+    backend: TritonBackend | None = None
+
+    def log_message(self, fmt, *args):
+        print("[%s] %s" % (time.strftime("%H:%M:%S"), fmt % args), flush=True)
+
+    def _send(self, code, body, content_type):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send(code, body, "application/json; charset=utf-8")
+
+    def _route(self):
+        path = urlparse(self.path).path
+        return path.rstrip("/") or "/"
+
+    def do_GET(self):
+        path = self._route()
+        if path in ("/", "/health", "/v1/health"):
+            data = self.backend.profiles()
+            voices = data.get("voices", {})
+            self._json(
+                200,
+                {
+                    "status": "ok",
+                    "service": "qwen3-tts",
+                    "engine": ENGINE_NAME,
+                    "model": data.get("model", "qwen3-tts"),
+                    "loaded": self.backend.model is not None,
+                    "voices": list(voices.keys()),
+                    "default_voice": data.get("default_voice"),
+                },
+            )
+        elif path in ("/v1/models", "/models"):
+            data = self.backend.profiles()
+            self._json(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": data.get("model", "qwen3-tts"),
+                            "object": "model",
+                            "created": int(time.time()),
+                            "owned_by": "local",
+                        }
+                    ],
+                },
+            )
+        elif path in ("/v1/audio/voices", "/audio/voices"):
+            data = self.backend.profiles()
+            self._json(
+                200,
+                {
+                    "voices": [
+                        {"id": k, "instruct": v.get("instruct", "")}
+                        for k, v in (data.get("voices") or {}).items()
+                    ]
+                },
+            )
+        else:
+            self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self._route()
+        if path not in ("/v1/audio/speech", "/audio/speech"):
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length > 0 else b""
+            req = json.loads(raw.decode("utf-8"))
+            text = (req.get("input") or "").strip()
+            if not text:
+                self._json(400, {"error": "missing 'input' text"})
+                return
+            voice = req.get("voice")
+            t0 = time.time()
+            gen_kwargs = extra_generation_args(req)
+            wav_bytes, sr, duration = self.backend.synthesize(
+                text=text,
+                voice=voice,
+                language=req.get("language"),
+                instruct_override=req.get("instruct"),
+                speed=req.get("speed"),
+                gen_kwargs=gen_kwargs,
+                seed=req.get("seed"),
+            )
+            print(
+                "[%s] voice=%s speed=%s extra=%s text_len=%d audio=%.2fs time=%.2fs"
+                % (
+                    time.strftime("%H:%M:%S"),
+                    voice,
+                    req.get("speed"),
+                    ",".join(sorted(gen_kwargs)) or "-",
+                    len(text),
+                    duration,
+                    time.time() - t0,
+                ),
+                flush=True,
+            )
+            self._send(200, wav_bytes, "audio/wav")
+        except ValueError as e:
+            self._json(400, {"error": str(e)})
+        except Exception as e:
+            traceback.print_exc()
+            self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
+
+
+def main():
+    ap = argparse.ArgumentParser(description="OpenAI-compatible Qwen3-TTS VoiceDesign server (Triton + CUDA Graph)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8010)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--voices", default=DEFAULT_VOICES)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    args = ap.parse_args()
+
+    backend = TritonBackend(args.model, args.device, args.dtype, args.voices)
+    backend.load()
+
+    Handler.backend = backend
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.daemon_threads = True
+    print("", flush=True)
+    print("Optimized Qwen3-TTS service is running.", flush=True)
+    print("  Engine   : %s" % ENGINE_NAME, flush=True)
+    print("  Base URL : http://%s:%d" % (args.host, args.port), flush=True)
+    print("  Endpoint : POST /v1/audio/speech", flush=True)
+    print("  Voices   : %s" % ", ".join(backend.profiles().get("voices", {}).keys()), flush=True)
+    print("  Health   : GET /health", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("Stopping...", flush=True)
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
