@@ -237,6 +237,44 @@ subtalker_temperature=0.65, subtalker_top_p=0.9, subtalker_top_k=50
 
 VoiceDesign 是按描述生成声音，**同一角色每次生成的音色可能略有漂移**，并非固定说话人模型。
 
+### 可选：用 Base 模型固定角色音色
+
+如果需要固定说话人，可以用官方的 Base 1.7B 模型做 voice clone。**这不是本仓库 Web UI / 服务端的功能**，只是给需要的人一个手动入口；下面使用本仓库环境里已安装的 `qwen-tts`。
+
+先下载 Base 权重（约 4.2 GB）：
+
+```powershell
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='Qwen/Qwen3-TTS-12Hz-1.7B-Base', local_dir=r'C:\path\to\qwen3-tts-native-win\models\Qwen3-TTS-12Hz-1.7B-Base')"
+```
+
+也可以用上面的 ModelScope 命令，把模型名换成 `Qwen/Qwen3-TTS-12Hz-1.7B-Base`。准备一段 3～10 秒的干净参考音频和对应的逐字文本，然后运行：
+
+```python
+from qwen_tts import Qwen3TTSModel
+import torch, soundfile as sf
+
+clone = Qwen3TTSModel.from_pretrained(
+    r"models\Qwen3-TTS-12Hz-1.7B-Base",
+    device_map="cuda:0",
+    dtype=torch.bfloat16,
+)
+
+# 只创建一次；同一角色多句台词都复用这个 prompt，音色就固定了
+prompt = clone.create_voice_clone_prompt(
+    ref_audio=r"reference.wav",
+    ref_text="参考音频里的完整原文",
+)
+
+wavs, sr = clone.generate_voice_clone(
+    text="要朗读的台词",
+    language="Chinese",
+    voice_clone_prompt=prompt,
+)
+sf.write("cloned.wav", wavs[0], sr)
+```
+
+参考音可以是已有的干净录音，也可以先用 VoiceDesign 生成一条；`ref_text` 要与参考音频逐字对应。`x_vector_only_mode=True` 可以不提供 `ref_text`，但官方说明克隆相似度会下降。运行这段脚本时如果 8010 服务还开着，会额外加载约 4.3 GB 的 Base 权重；显存紧张时先停掉服务。完整示例见官方 [Voice Clone](https://github.com/QwenLM/Qwen3-TTS#voice-clone) 和 [Voice Design then Clone](https://github.com/QwenLM/Qwen3-TTS#voice-design-then-clone)。
+
 ## 声线管理 Web UI
 
 服务启动后，用浏览器打开：
