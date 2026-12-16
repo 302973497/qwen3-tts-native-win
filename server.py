@@ -17,17 +17,18 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import soundfile as sf
 import torch
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(BASE, "models", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
 DEFAULT_VOICES = os.path.join(BASE, "voices.json")
+UI_FILE = os.path.join(BASE, "ui.html")
 ENGINE_NAME = "faster-qwen3-tts + qwen3-tts-triton (CUDA Graph + Triton)"
 
 # The same low-temperature defaults used for the Windows benchmarks.
@@ -113,6 +114,7 @@ class TritonBackend:
         self.device = device
         self.dtype_name = dtype_name
         self.lock = threading.Lock()
+        self.voices_lock = threading.Lock()
         self.model = None
         self.runner = None
 
@@ -184,6 +186,82 @@ class TritonBackend:
     def profiles(self) -> dict:
         with open(self.voices_path, "r", encoding="utf-8") as f:
             return json.load(f)
+
+    def _save_profiles(self, data: dict) -> None:
+        tmp = self.voices_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, self.voices_path)
+
+    def upsert_voice(self, name: str, instruct: str, set_default: bool = False, original_name: str | None = None) -> dict:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("voice name is empty")
+        if len(name) > 64:
+            raise ValueError("voice name is too long (max 64 characters)")
+        if "|" in name or "\r" in name or "\n" in name:
+            raise ValueError("voice name cannot contain '|' or newlines")
+        if not isinstance(instruct, str) or not instruct.strip():
+            raise ValueError("instruct is empty")
+        instruct = instruct.strip()
+        original_name = (original_name or "").strip()
+        if original_name == name:
+            original_name = ""
+        with self.voices_lock:
+            data = self.profiles()
+            voices = data.setdefault("voices", {})
+            if original_name:
+                if original_name not in voices:
+                    raise ValueError("original voice %r not found" % original_name)
+                if name in voices:
+                    raise ValueError("voice %r already exists" % name)
+                renamed = {}
+                for key, value in voices.items():
+                    if key == original_name:
+                        entry = dict(value) if isinstance(value, dict) else {}
+                        entry["instruct"] = instruct
+                        renamed[name] = entry
+                    else:
+                        renamed[key] = value
+                data["voices"] = renamed
+                if data.get("default_voice") == original_name:
+                    data["default_voice"] = name
+                aliases = data.get("aliases") or {}
+                if aliases:
+                    data["aliases"] = {
+                        k: (name if v == original_name else v) for k, v in aliases.items()
+                    }
+            else:
+                entry = voices.get(name)
+                if not isinstance(entry, dict):
+                    entry = {}
+                entry["instruct"] = instruct
+                voices[name] = entry
+            if set_default or not data.get("default_voice"):
+                data["default_voice"] = name
+            self._save_profiles(data)
+            return data
+
+    def delete_voice(self, name: str) -> dict:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("voice name is empty")
+        with self.voices_lock:
+            data = self.profiles()
+            voices = data.get("voices") or {}
+            if name not in voices:
+                raise ValueError("unknown voice %r" % name)
+            if len(voices) <= 1:
+                raise ValueError("cannot delete the last voice")
+            del voices[name]
+            if data.get("default_voice") == name:
+                data["default_voice"] = next(iter(voices))
+            aliases = data.get("aliases") or {}
+            if aliases:
+                data["aliases"] = {k: v for k, v in aliases.items() if v != name}
+            self._save_profiles(data)
+            return data
 
     def synthesize(
         self,
@@ -327,7 +405,7 @@ class TritonBackend:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "Qwen3TTS-NativeWin/0.2.0"
+    server_version = "Qwen3TTS-NativeWin/0.3.0"
     backend: TritonBackend | None = None
     streaming_default = False
 
@@ -373,9 +451,27 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         return path.rstrip("/") or "/"
 
+    def _serve_ui(self):
+        try:
+            with open(UI_FILE, "r", encoding="utf-8") as f:
+                html = f.read()
+        except OSError:
+            self._json(404, {"error": "ui.html not found"})
+            return
+        self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+
     def do_GET(self):
         path = self._route()
-        if path in ("/", "/health", "/v1/health"):
+        if path in ("/ui", "/ui.html"):
+            self._serve_ui()
+        elif path == "/" and "text/html" in self.headers.get("Accept", ""):
+            self.send_response(302)
+            self.send_header("Location", "/ui")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == "/api/voices":
+            self._json(200, self.backend.profiles())
+        elif path in ("/", "/health", "/v1/health"):
             data = self.backend.profiles()
             voices = data.get("voices", {})
             self._json(
@@ -388,6 +484,7 @@ class Handler(BaseHTTPRequestHandler):
                     "loaded": self.backend.model is not None,
                     "voices": list(voices.keys()),
                     "default_voice": data.get("default_voice"),
+                    "ui": "/ui",
                 },
             )
         elif path in ("/v1/models", "/models"):
@@ -422,6 +519,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self._route()
+        if path in ("/api/voices", "/admin/voices"):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                req = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(req, dict):
+                    raise ValueError("JSON body must be an object")
+                set_default = req.get("set_default")
+                if isinstance(set_default, str):
+                    set_default = set_default.strip().lower() in ("1", "true", "yes", "on")
+                else:
+                    set_default = bool(set_default)
+                data = self.backend.upsert_voice(
+                    name=req.get("name") or req.get("voice"),
+                    instruct=req.get("instruct", ""),
+                    set_default=set_default,
+                    original_name=req.get("original_name"),
+                )
+                self._json(200, {"ok": True, "data": data})
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+            except Exception as e:
+                traceback.print_exc()
+                self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
+            return
         if path not in ("/v1/audio/speech", "/audio/speech"):
             self._json(404, {"error": "not found"})
             return
@@ -505,6 +627,22 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
 
+    def do_DELETE(self):
+        path = self._route()
+        if path not in ("/api/voices", "/admin/voices"):
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            query = parse_qs(urlparse(self.path).query)
+            name = (query.get("name") or [""])[0]
+            data = self.backend.delete_voice(name)
+            self._json(200, {"ok": True, "data": data})
+        except ValueError as e:
+            self._json(400, {"error": str(e)})
+        except Exception as e:
+            traceback.print_exc()
+            self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
+
 
 def main():
     ap = argparse.ArgumentParser(description="OpenAI-compatible Qwen3-TTS VoiceDesign server (Triton + CUDA Graph)")
@@ -530,6 +668,7 @@ def main():
     print("Optimized Qwen3-TTS service is running.", flush=True)
     print("  Engine   : %s" % ENGINE_NAME, flush=True)
     print("  Base URL : http://%s:%d" % (args.host, args.port), flush=True)
+    print("  Web UI   : http://%s:%d/ui" % (args.host, args.port), flush=True)
     print("  Endpoint : POST /v1/audio/speech", flush=True)
     print("  Streaming: %s (chunk_size=%d)" % ("on" if args.stream else "off (send stream:true per request)", args.stream_chunk_size), flush=True)
     print("  Voices   : %s" % ", ".join(backend.profiles().get("voices", {}).keys()), flush=True)
