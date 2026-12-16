@@ -6,6 +6,26 @@
 
 > The upstream `qwen3-tts-triton` project was only verified on Linux/WSL2. This repository shows that the same CUDA Graph + Triton combination works on **native Windows 11**, with pinned versions and a tested setup.
 
+## 目录
+
+- [实测结果](#实测结果)
+- [特性](#特性)
+- [环境要求](#环境要求)
+- [安装](#安装)
+  - [手动下载模型](#手动下载模型)
+- [LunaTranslator 配置](#lunatranslator-配置)
+  - [用 Web UI 自动配置 Luna](#用-web-ui-自动配置-luna)
+  - [服务端接口](#服务端接口)
+  - [流式输出](#流式输出)
+- [参数说明](#参数说明)
+- [声音配置](#声音配置)
+  - [可选：用 Base 模型固定角色音色](#可选用-base-模型固定角色音色)
+- [声线管理 Web UI](#声线管理-web-ui)
+- [限制与说明](#限制与说明)
+- [排障](#排障)
+- [致谢与许可](#致谢与许可)
+- [English summary](#english-summary)
+
 ## 实测结果
 
 测试环境：Windows 11、RTX 5090 D（32 GB）、Python 3.12、`torch 2.9.1+cu128`、Triton 3.5.1、`qwen3-tts-triton 0.3.0`；模型为 `Qwen3-TTS-12Hz-1.7B-VoiceDesign`，低温采样。
