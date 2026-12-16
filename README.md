@@ -295,6 +295,7 @@ http://127.0.0.1:8010/ui
 
 - [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) — Qwen 团队
 - [qwen3-tts-triton](https://github.com/newgrit1004/qwen3-tts-triton) — Triton kernel fusion 与 Hybrid runner
+- [faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts) — CUDA Graph 推理
 - [triton-windows](https://github.com/triton-lang/triton-windows)
 
 更完整的第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
