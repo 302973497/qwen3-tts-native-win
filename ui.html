@@ -93,15 +93,27 @@
     }
     .editor { padding-bottom: 6px; }
     .editor-body { padding: 0 22px 16px; }
+    .luna-panel { grid-column: 1 / -1; }
+    .luna-body { padding: 0 22px 18px; }
+    .luna-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+    .luna-row .field { flex: 1; min-width: 240px; margin-bottom: 0; }
+    .luna-row .btn { height: 42px; }
+    .luna-row-secondary { margin-top: 14px; align-items: center; }
+    .luna-row-secondary .field { max-width: 360px; }
+    .luna-status { flex: 1; min-width: 240px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+    .luna-status.ok { color: var(--ok); }
+    .luna-status.warn { color: #a16207; }
+    .luna-status.error { color: var(--error); }
+    .badge.optional { background: #eef2f7; color: #657389; }
     .field { display: block; margin: 0 0 18px; }
     .field > span { display: block; font-size: 13px; font-weight: 600; margin-bottom: 7px; }
-    input[type="text"], textarea {
+    input[type="text"], select, textarea {
       width: 100%; border: 1px solid var(--line); border-radius: 10px;
       background: #fff; color: var(--text); font: inherit; padding: 11px 12px;
       outline: none; transition: border-color .15s, box-shadow .15s;
     }
     textarea { resize: vertical; min-height: 150px; }
-    input[type="text"]:focus, textarea:focus {
+    input[type="text"]:focus, select:focus, textarea:focus {
       border-color: #8fb4ff; box-shadow: 0 0 0 3px rgba(37, 99, 235, .12);
     }
     .hint { display: block; color: var(--muted); font-size: 12px; margin-top: 6px; }
@@ -155,6 +167,31 @@
   </header>
 
   <main class="layout">
+    <section class="panel luna-panel">
+      <div class="panel-head">
+        <div class="title-row"><h2>LunaTranslator 自动配置</h2><span class="badge optional">可选</span></div>
+        <span class="muted">写入前自动备份 config.json</span>
+      </div>
+      <div class="luna-body">
+        <div class="luna-row">
+          <label class="field">
+            <span>LunaTranslator 安装目录</span>
+            <input id="lunaPath" type="text" autocomplete="off" placeholder="例如 C:\FANYI\LunaTranslator">
+          </label>
+          <button class="btn" id="lunaCheckBtn" type="button">检查当前配置</button>
+          <button class="btn primary" id="lunaApplyBtn" type="button">自动配置</button>
+        </div>
+        <div class="luna-row luna-row-secondary">
+          <label class="field">
+            <span>配置后选用的声音</span>
+            <select id="lunaVoice"><option value="">保留 Luna 当前选择</option></select>
+          </label>
+          <div class="luna-status" id="lunaStatus">填写目录后可检查，再点自动配置。</div>
+        </div>
+        <span class="hint">会启用“大模型通用接口”、关闭其他 TTS 引擎、写入本服务 API 地址/模型/当前声音列表，语速设为 0，并开启“只读译文”和“自动朗读”。Luna 运行时不会写入；请先退出 Luna。</span>
+      </div>
+    </section>
+
     <aside class="panel">
       <div class="panel-head">
         <div><h2>声线列表</h2><span class="muted" id="voiceCount"></span></div>
@@ -166,7 +203,7 @@
     <section class="panel editor">
       <div class="panel-head">
         <div class="title-row"><h2 id="editorTitle">编辑声线</h2><span class="badge" id="defaultBadge" hidden>当前默认</span></div>
-        <span class="muted">保存后 Luna 立即可用</span>
+        <span class="muted">保存后写入 voices.json；可用上方同步 Luna</span>
       </div>
       <div class="editor-body">
         <label class="field">
@@ -216,6 +253,7 @@
   <script>
     const $ = (id) => document.getElementById(id);
     const state = { data: null, selected: null, isNew: false, audioUrl: null, busy: false };
+    const LUNA_PATH_KEY = "qwen3tts.lunaPath";
 
     async function api(path, options) {
       const res = await fetch(path, options || {});
@@ -266,6 +304,32 @@
         item.addEventListener("click", () => selectVoice(name));
         list.appendChild(item);
       }
+      updateLunaVoiceOptions();
+    }
+
+    function updateLunaVoiceOptions() {
+      const sel = $("lunaVoice");
+      const previous = sel.value;
+      sel.replaceChildren();
+      const keep = document.createElement("option");
+      keep.value = "";
+      keep.textContent = "保留 Luna 当前选择";
+      sel.appendChild(keep);
+      for (const name of names()) {
+        const option = document.createElement("option");
+        option.value = name;
+        option.textContent = name;
+        sel.appendChild(option);
+      }
+      if ([...sel.options].some((option) => option.value === previous)) {
+        sel.value = previous;
+      }
+    }
+
+    function setLunaStatus(message, kind) {
+      const el = $("lunaStatus");
+      el.textContent = message;
+      el.className = "luna-status" + (kind ? " " + kind : "");
     }
 
     function fillEditor(name, isNew) {
@@ -404,6 +468,63 @@
       }
     }
 
+    async function checkLuna(silent) {
+      const path = $("lunaPath").value.trim();
+      if (!path) {
+        if (!silent) setLunaStatus("请填写 LunaTranslator 安装目录", "error");
+        return;
+      }
+      localStorage.setItem(LUNA_PATH_KEY, path);
+      if (!silent) setLunaStatus("检查中…", "");
+      try {
+        const res = await api("/api/luna/inspect?path=" + encodeURIComponent(path));
+        const current = res.current || {};
+        const engines = (current.enabled_engines || []).join("、") || "无";
+        const summary = "当前引擎：" + engines + "；语速：" + current.rate +
+          "；只读译文：" + (current.read_trans ? "开" : "关");
+        if (res.running) {
+          const processes = (res.processes || []).map((p) => p.name || ("PID " + p.pid)).join("、");
+          setLunaStatus(summary + "。检测到 Luna 正在运行（" + processes +
+            "）；请先退出 Luna，再点自动配置。", "warn");
+        } else {
+          setLunaStatus(summary + "。可以自动配置；写入前会自动备份 config.json。", "ok");
+        }
+      } catch (e) {
+        if (!silent) setLunaStatus("检查失败：" + e.message, "error");
+        else setLunaStatus("尚未配置；填写 LunaTranslator 目录后可检查。", "");
+      }
+    }
+
+    async function applyLuna() {
+      const path = $("lunaPath").value.trim();
+      if (!path) {
+        setLunaStatus("请填写 LunaTranslator 安装目录", "error");
+        return;
+      }
+      localStorage.setItem(LUNA_PATH_KEY, path);
+      if (!confirm("将修改 LunaTranslator 的 config.json（会自动备份）。请确认 Luna 已经退出。继续吗？")) {
+        return;
+      }
+      $("lunaApplyBtn").disabled = true;
+      $("lunaCheckBtn").disabled = true;
+      setLunaStatus("正在写入配置…", "");
+      try {
+        const res = await api("/api/luna/configure", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: path, voice: $("lunaVoice").value || null }),
+        });
+        const applied = res.applied || {};
+        setLunaStatus("已配置：大模型通用接口、声音「" + applied.voice +
+          "」、语速 0。备份：" + res.backup + "。请重新启动 LunaTranslator。", "ok");
+      } catch (e) {
+        setLunaStatus("配置失败：" + e.message, "error");
+      } finally {
+        $("lunaApplyBtn").disabled = false;
+        $("lunaCheckBtn").disabled = false;
+      }
+    }
+
     async function loadVoices() {
       try {
         state.data = await api("/api/voices");
@@ -412,6 +533,11 @@
         if (defaultName) fillEditor(defaultName, false);
         else newVoice();
         $("endpoint").textContent = location.origin + "/v1";
+        const savedPath = localStorage.getItem(LUNA_PATH_KEY);
+        if (savedPath) {
+          $("lunaPath").value = savedPath;
+          checkLuna(true);
+        }
       } catch (e) {
         setStatus("加载声线失败：" + e.message, "error");
       }
@@ -421,6 +547,14 @@
     $("saveBtn").addEventListener("click", saveVoice);
     $("deleteBtn").addEventListener("click", deleteVoice);
     $("previewBtn").addEventListener("click", previewVoice);
+    $("lunaCheckBtn").addEventListener("click", () => checkLuna(false));
+    $("lunaApplyBtn").addEventListener("click", applyLuna);
+    $("lunaPath").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        checkLuna(false);
+      }
+    });
     $("setDefault").addEventListener("change", () => {
       $("defaultBadge").hidden = !$("setDefault").checked;
     });

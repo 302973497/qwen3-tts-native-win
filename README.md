@@ -41,6 +41,7 @@
 - 真流式音频输出（chunked WAV）；LunaTranslator 客户端可边收边播
 - OpenAI 兼容接口，可直接给 LunaTranslator 的“大模型通用接口”使用
 - 内置声线管理 Web UI（`http://127.0.0.1:8010/ui`）：新增、编辑、删除、设为默认、试听
+- Web UI 可填写 LunaTranslator 目录，一键写入 API、模型、声音列表和语速等 TTS 配置（自动备份）
 - `voices.json` 保存 12 个示例声线；`instruct` 即 VoiceDesign 描述，修改后无需重启
 - 支持 Luna 的语速滑块（服务端用 librosa 做 0.5～2.0 倍保持音高的时间拉伸）
 - 只绑定 `127.0.0.1`，无 API Key、无外部上传
@@ -132,6 +133,25 @@ modelscope download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --local-dir models\Qwen
 5. 只读译文时，打开“朗读翻译”，关闭“朗读原文”。
 
 角色切换可在 TTS 的“语音指定”中按台词文本指定不同声音（规则匹配是静态的，不会自动识别说话人情绪）。
+
+### 用 Web UI 自动配置 Luna
+
+在 `http://127.0.0.1:8010/ui` 顶部的 **LunaTranslator 自动配置** 里填写安装目录，例如 `C:\FANYI\LunaTranslator`，点“检查当前配置”，确认后点“自动配置”。已在 **LunaTranslator 12.1.4.10** 的 `userconfig/config.json` 结构上验证。
+
+它会：
+
+- 启用 `大模型通用接口`，关闭其他 TTS 引擎
+- 写入本服务地址（如 `http://127.0.0.1:8010/v1`）、空 API Key、模型 `qwen3-tts`
+- 用当前 `voices.json` 更新 Luna 的支持声音列表
+- 可选地保留 Luna 当前声音，或指定一个新声音
+- 设置语速为 0（正常），打开“只读译文”、关闭“朗读原文”，并开启自动朗读
+
+**Luna 必须在退出状态。** 如果检测到 LunaTranslator 进程，接口会返回 409 并拒绝写入，因为运行中的 Luna 退出时会覆盖配置。脚本会先把原配置备份为 `config.json.bak-YYYYMMDD-HHMMSS`，再原子替换 `config.json`；应用后重新启动 Luna 即可。
+
+接口：
+
+- `GET /api/luna/inspect?path=...`：读取当前 TTS 配置、Luna 是否运行、推荐设置
+- `POST /api/luna/configure`：JSON `{"path": "...", "voice": "可选"}`，执行自动配置
 
 ### 服务端接口
 
@@ -276,7 +296,7 @@ http://127.0.0.1:8010/ui
 
 ## English summary
 
-This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses `faster-qwen3-tts` for CUDA Graph capture plus `qwen3-tts-triton` for Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend. The default launcher uses chunked WAV streaming; Luna's BASS player starts playback after the first chunk. A built-in web UI at `/ui` lets you manage voices without editing JSON by hand.
+This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses `faster-qwen3-tts` for CUDA Graph capture plus `qwen3-tts-triton` for Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend. The default launcher uses chunked WAV streaming; Luna's BASS player starts playback after the first chunk. A built-in web UI at `/ui` lets you manage voices without editing JSON by hand and can automatically configure LunaTranslator's TTS engine, API URL, voice list, and speech rate from its installation directory.
 
 Models, Python environments, and third-party binaries are not bundled. See the Chinese sections above for installation, API, and limitations.
 

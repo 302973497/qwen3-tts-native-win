@@ -12,6 +12,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 import struct
 import threading
 import time
@@ -23,7 +24,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(BASE, "models", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
@@ -107,6 +108,110 @@ def wav_stream_header(sample_rate: int, channels: int = 1, bits: int = 16) -> by
     )
 
 
+class LunaRunningError(RuntimeError):
+    def __init__(self, processes):
+        self.processes = processes
+        names = ", ".join(str(p.get("name") or p.get("pid")) for p in processes)
+        super().__init__("LunaTranslator is running (%s); close it before applying configuration" % names)
+
+
+def find_luna_processes():
+    """Return running LunaTranslator processes, if any."""
+    processes = []
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            info = proc.info
+            name = info.get("name") or ""
+            if "lunatranslator" in name.lower():
+                processes.append(
+                    {"pid": info.get("pid"), "name": name, "exe": info.get("exe")}
+                )
+        return processes
+    except Exception:
+        pass
+    try:
+        import csv
+        import io
+        import subprocess
+
+        output = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"], text=True, errors="ignore", timeout=10
+        )
+        for row in csv.reader(io.StringIO(output)):
+            if row and "lunatranslator" in row[0].lower():
+                processes.append(
+                    {
+                        "pid": int(row[1]) if row[1].isdigit() else row[1],
+                        "name": row[0],
+                        "exe": None,
+                    }
+                )
+    except Exception:
+        pass
+    return processes
+
+
+def resolve_luna_config(path: str) -> str:
+    raw = (path or "").strip().strip('"')
+    if not raw:
+        raise ValueError("LunaTranslator directory path is empty")
+    resolved = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
+    if os.path.isdir(resolved):
+        candidates = [
+            os.path.join(resolved, "userconfig", "config.json"),
+            os.path.join(resolved, "config.json"),
+        ]
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                resolved = candidate
+                break
+        else:
+            raise ValueError("config.json not found under %s" % resolved)
+    if os.path.basename(resolved).lower() != "config.json":
+        raise ValueError("expected a LunaTranslator directory or userconfig/config.json")
+    if not os.path.isfile(resolved):
+        raise ValueError("config.json not found: %s" % resolved)
+    return resolved
+
+
+def load_luna_config(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as e:
+        raise ValueError("config.json is not valid JSON: %s" % e)
+    if not isinstance(data, dict):
+        raise ValueError("config.json root must be a JSON object")
+    return data
+
+
+def summarize_luna_config(data: dict) -> dict:
+    reader = data.get("reader") if isinstance(data.get("reader"), dict) else {}
+    engine = reader.get("chatgpttts") if isinstance(reader.get("chatgpttts"), dict) else {}
+    args = engine.get("args") if isinstance(engine.get("args"), dict) else {}
+    ttscommon = data.get("ttscommon") if isinstance(data.get("ttscommon"), dict) else {}
+    enabled = [
+        name
+        for name, cfg in reader.items()
+        if isinstance(cfg, dict) and cfg.get("use")
+    ]
+    voice_list = args.get("voice_list")
+    return {
+        "enabled_engines": enabled,
+        "chatgpttts_enabled": bool(engine.get("use")),
+        "api_url": args.get("API接口地址"),
+        "model": args.get("model"),
+        "voice": engine.get("voice"),
+        "voice_list_count": len(voice_list) if isinstance(voice_list, list) else 0,
+        "rate": ttscommon.get("rate"),
+        "read_trans": bool(data.get("read_trans")),
+        "read_raw": bool(data.get("read_raw")),
+        "autoread": bool(data.get("autoread")),
+    }
+
+
 class TritonBackend:
     def __init__(self, model_dir: str, device: str, dtype_name: str, voices_path: str):
         self.model_dir = model_dir
@@ -115,8 +220,10 @@ class TritonBackend:
         self.dtype_name = dtype_name
         self.lock = threading.Lock()
         self.voices_lock = threading.Lock()
+        self.luna_lock = threading.Lock()
         self.model = None
         self.runner = None
+        self.api_base = "http://127.0.0.1:8010/v1"
 
     def load(self) -> None:
         from qwen3_tts_triton import TritonFasterRunner
@@ -263,6 +370,145 @@ class TritonBackend:
             self._save_profiles(data)
             return data
 
+    def _backup_luna_config(self, config_path: str) -> str:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = config_path + ".bak-" + stamp
+        index = 1
+        while os.path.exists(backup):
+            backup = config_path + ".bak-" + stamp + "-%d" % index
+            index += 1
+        shutil.copy2(config_path, backup)
+        return backup
+
+    def inspect_luna(self, path: str) -> dict:
+        config_path = resolve_luna_config(path)
+        config = load_luna_config(config_path)
+        profiles = self.profiles()
+        voices = list((profiles.get("voices") or {}).keys())
+        reader = config.get("reader") if isinstance(config.get("reader"), dict) else {}
+        engine = reader.get("chatgpttts") if isinstance(reader.get("chatgpttts"), dict) else {}
+        current_voice = engine.get("voice")
+        if current_voice in voices:
+            suggested_voice = current_voice
+        elif profiles.get("default_voice") in voices:
+            suggested_voice = profiles.get("default_voice")
+        else:
+            suggested_voice = voices[0] if voices else ""
+        processes = find_luna_processes()
+        return {
+            "config_path": config_path,
+            "running": bool(processes),
+            "processes": processes,
+            "can_apply": not processes,
+            "current": summarize_luna_config(config),
+            "suggested": {
+                "api_url": self.api_base,
+                "model": profiles.get("model") or "qwen3-tts",
+                "voice": suggested_voice,
+                "voice_list": voices,
+                "rate": 0,
+                "read_trans": True,
+                "read_raw": False,
+                "autoread": True,
+            },
+        }
+
+    def configure_luna(self, path: str, voice: str | None = None) -> dict:
+        config_path = resolve_luna_config(path)
+        processes = find_luna_processes()
+        if processes:
+            raise LunaRunningError(processes)
+        profiles = self.profiles()
+        voice_names = list((profiles.get("voices") or {}).keys())
+        if not voice_names:
+            raise ValueError("voices.json has no voices")
+        if voice:
+            voice = str(voice).strip()
+            if voice not in voice_names:
+                raise ValueError("voice %r is not in voices.json" % voice)
+        with self.luna_lock:
+            config = load_luna_config(config_path)
+            reader = config.get("reader")
+            if not isinstance(reader, dict):
+                raise ValueError("config.json has no 'reader' object")
+            engine = reader.get("chatgpttts")
+            if not isinstance(engine, dict):
+                raise ValueError(
+                    "reader.chatgpttts not found in config.json; open Luna's TTS settings once and retry"
+                )
+            args = engine.get("args")
+            if not isinstance(args, dict):
+                args = {}
+                engine["args"] = args
+
+            if voice:
+                chosen_voice = voice
+            else:
+                existing = engine.get("voice")
+                if isinstance(existing, str) and existing in voice_names:
+                    chosen_voice = existing
+                elif profiles.get("default_voice") in voice_names:
+                    chosen_voice = profiles["default_voice"]
+                else:
+                    chosen_voice = voice_names[0]
+
+            disabled_engines = []
+            for name, cfg in reader.items():
+                if not isinstance(cfg, dict) or "use" not in cfg:
+                    continue
+                if name != "chatgpttts" and cfg.get("use"):
+                    disabled_engines.append(name)
+                cfg["use"] = name == "chatgpttts"
+
+            model = profiles.get("model") or "qwen3-tts"
+            engine["use"] = True
+            engine["voice"] = chosen_voice
+            args["API接口地址"] = self.api_base
+            args["SECRET_KEY"] = ""
+            args["model"] = model
+            cache = args.get("modellistcache")
+            if not isinstance(cache, list):
+                cache = []
+            if model not in cache:
+                cache.append(model)
+            args["modellistcache"] = cache
+            args["voice_list"] = voice_names
+            if args.get("customparams") is None:
+                args["customparams"] = []
+
+            ttscommon = config.get("ttscommon")
+            if not isinstance(ttscommon, dict):
+                ttscommon = {}
+                config["ttscommon"] = ttscommon
+            ttscommon["rate"] = 0
+            config["read_trans"] = True
+            config["read_raw"] = False
+            config["autoread"] = True
+
+            backup = self._backup_luna_config(config_path)
+            tmp = config_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(config, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.replace(tmp, config_path)
+            return {
+                "config_path": config_path,
+                "backup": backup,
+                "restart_required": True,
+                "applied": {
+                    "engine": "chatgpttts",
+                    "api_url": self.api_base,
+                    "model": model,
+                    "voice": chosen_voice,
+                    "voice_count": len(voice_names),
+                    "rate": 0,
+                    "read_trans": True,
+                    "read_raw": False,
+                    "autoread": True,
+                    "disabled_engines": disabled_engines,
+                },
+            }
+
     def synthesize(
         self,
         text: str,
@@ -405,7 +651,7 @@ class TritonBackend:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "Qwen3TTS-NativeWin/0.3.0"
+    server_version = "Qwen3TTS-NativeWin/0.4.0"
     backend: TritonBackend | None = None
     streaming_default = False
 
@@ -471,6 +717,16 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif path == "/api/voices":
             self._json(200, self.backend.profiles())
+        elif path == "/api/luna/inspect":
+            try:
+                query = parse_qs(urlparse(self.path).query)
+                target = (query.get("path") or [""])[0]
+                self._json(200, self.backend.inspect_luna(target))
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+            except Exception as e:
+                traceback.print_exc()
+                self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
         elif path in ("/", "/health", "/v1/health"):
             data = self.backend.profiles()
             voices = data.get("voices", {})
@@ -538,6 +794,26 @@ class Handler(BaseHTTPRequestHandler):
                     original_name=req.get("original_name"),
                 )
                 self._json(200, {"ok": True, "data": data})
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+            except Exception as e:
+                traceback.print_exc()
+                self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
+            return
+        if path in ("/api/luna/configure", "/api/luna/apply"):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                req = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(req, dict):
+                    raise ValueError("JSON body must be an object")
+                data = self.backend.configure_luna(
+                    path=req.get("path", ""),
+                    voice=req.get("voice"),
+                )
+                self._json(200, {"ok": True, **data})
+            except LunaRunningError as e:
+                self._json(409, {"error": str(e), "processes": e.processes})
             except ValueError as e:
                 self._json(400, {"error": str(e)})
             except Exception as e:
@@ -658,6 +934,7 @@ def main():
 
     backend = TritonBackend(args.model, args.device, args.dtype, args.voices)
     backend.stream_chunk_size = args.stream_chunk_size
+    backend.api_base = "http://127.0.0.1:%d/v1" % args.port
     backend.load()
 
     Handler.backend = backend
