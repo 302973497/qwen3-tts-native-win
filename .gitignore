@@ -8,6 +8,7 @@
 /samples/
 /triton-samples/
 /output/
+/settings.json
 __pycache__/
 *.py[cod]
 *.log

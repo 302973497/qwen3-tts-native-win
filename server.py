@@ -24,12 +24,13 @@ import numpy as np
 import soundfile as sf
 import torch
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(BASE, "models", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
 DEFAULT_VOICES = os.path.join(BASE, "voices.json")
 UI_FILE = os.path.join(BASE, "ui.html")
+SETTINGS_FILE = os.path.join(BASE, "settings.json")
 ENGINE_NAME = "faster-qwen3-tts + qwen3-tts-triton (CUDA Graph + Triton)"
 
 # The same low-temperature defaults used for the Windows benchmarks.
@@ -221,9 +222,12 @@ class TritonBackend:
         self.lock = threading.Lock()
         self.voices_lock = threading.Lock()
         self.luna_lock = threading.Lock()
+        self.settings_lock = threading.Lock()
         self.model = None
         self.runner = None
         self.api_base = "http://127.0.0.1:8010/v1"
+        self.streaming_default = True
+        self.stream_chunk_size = 4
 
     def load(self) -> None:
         from qwen3_tts_triton import TritonFasterRunner
@@ -379,6 +383,43 @@ class TritonBackend:
             index += 1
         shutil.copy2(config_path, backup)
         return backup
+
+    def load_settings(self) -> dict:
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get("streaming"), bool):
+                    self.streaming_default = data["streaming"]
+                chunk_size = data.get("stream_chunk_size")
+                if isinstance(chunk_size, int) and chunk_size > 0:
+                    self.stream_chunk_size = max(1, min(64, chunk_size))
+        except FileNotFoundError:
+            pass
+        except Exception:
+            traceback.print_exc()
+            print("Warning: could not read settings.json; using defaults", flush=True)
+        return {
+            "streaming": self.streaming_default,
+            "stream_chunk_size": self.stream_chunk_size,
+        }
+
+    def save_settings(self, streaming=None, stream_chunk_size=None) -> dict:
+        with self.settings_lock:
+            if streaming is not None:
+                self.streaming_default = bool(streaming)
+            if stream_chunk_size is not None:
+                self.stream_chunk_size = max(1, min(64, int(stream_chunk_size)))
+            data = {
+                "streaming": self.streaming_default,
+                "stream_chunk_size": self.stream_chunk_size,
+            }
+            tmp = SETTINGS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.replace(tmp, SETTINGS_FILE)
+            return data
 
     def inspect_luna(self, path: str) -> dict:
         config_path = resolve_luna_config(path)
@@ -651,7 +692,7 @@ class TritonBackend:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "Qwen3TTS-NativeWin/0.4.0"
+    server_version = "Qwen3TTS-NativeWin/0.5.0"
     backend: TritonBackend | None = None
     streaming_default = False
 
@@ -717,6 +758,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif path == "/api/voices":
             self._json(200, self.backend.profiles())
+        elif path == "/api/settings":
+            self._json(
+                200,
+                {
+                    "streaming": bool(self.backend.streaming_default),
+                    "stream_chunk_size": int(self.backend.stream_chunk_size),
+                },
+            )
         elif path == "/api/luna/inspect":
             try:
                 query = parse_qs(urlparse(self.path).query)
@@ -741,6 +790,8 @@ class Handler(BaseHTTPRequestHandler):
                     "voices": list(voices.keys()),
                     "default_voice": data.get("default_voice"),
                     "ui": "/ui",
+                    "streaming": bool(self.backend.streaming_default),
+                    "stream_chunk_size": int(self.backend.stream_chunk_size),
                 },
             )
         elif path in ("/v1/models", "/models"):
@@ -820,6 +871,30 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
             return
+        if path == "/api/settings":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                req = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(req, dict):
+                    raise ValueError("JSON body must be an object")
+                streaming = req.get("streaming")
+                if isinstance(streaming, str):
+                    streaming = streaming.strip().lower() in ("1", "true", "yes", "on")
+                elif streaming is not None:
+                    streaming = bool(streaming)
+                chunk_size = req.get("stream_chunk_size")
+                data = self.backend.save_settings(
+                    streaming=streaming,
+                    stream_chunk_size=int(chunk_size) if chunk_size is not None else None,
+                )
+                self._json(200, {"ok": True, **data})
+            except (TypeError, ValueError) as e:
+                self._json(400, {"error": str(e)})
+            except Exception as e:
+                traceback.print_exc()
+                self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
+            return
         if path not in ("/v1/audio/speech", "/audio/speech"):
             self._json(404, {"error": "not found"})
             return
@@ -834,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
             voice = req.get("voice")
             t0 = time.time()
             gen_kwargs = extra_generation_args(req)
-            stream_mode = self.streaming_default
+            stream_mode = bool(self.backend.streaming_default)
             if req.get("stream") is not None:
                 value = req.get("stream")
                 if isinstance(value, str):
@@ -850,7 +925,7 @@ class Handler(BaseHTTPRequestHandler):
                     speed=req.get("speed"),
                     gen_kwargs=gen_kwargs,
                     seed=req.get("seed"),
-                    chunk_size=getattr(self.backend, "stream_chunk_size", 4),
+                    chunk_size=int(self.backend.stream_chunk_size),
                 )
                 # Pull the first chunk before committing to a 200 response so
                 # voice/argument errors can still be reported as JSON.
@@ -928,17 +1003,31 @@ def main():
     ap.add_argument("--voices", default=DEFAULT_VOICES)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
-    ap.add_argument("--stream", action="store_true", help="stream audio chunks from /v1/audio/speech")
-    ap.add_argument("--stream-chunk-size", type=int, default=4, help="codec frames per streaming chunk (default: 4)")
+    ap.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="force streaming on/off; omitted = use settings.json (default: on)",
+    )
+    ap.add_argument(
+        "--stream-chunk-size",
+        type=int,
+        default=None,
+        help="codec frames per streaming chunk; omitted = use settings.json (default: 4)",
+    )
     args = ap.parse_args()
 
     backend = TritonBackend(args.model, args.device, args.dtype, args.voices)
-    backend.stream_chunk_size = args.stream_chunk_size
     backend.api_base = "http://127.0.0.1:%d/v1" % args.port
+    backend.load_settings()
+    if args.stream is not None:
+        backend.streaming_default = bool(args.stream)
+    if args.stream_chunk_size is not None:
+        backend.stream_chunk_size = max(1, min(64, int(args.stream_chunk_size)))
     backend.load()
 
     Handler.backend = backend
-    Handler.streaming_default = args.stream
+    Handler.streaming_default = backend.streaming_default
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     print("", flush=True)
@@ -947,7 +1036,11 @@ def main():
     print("  Base URL : http://%s:%d" % (args.host, args.port), flush=True)
     print("  Web UI   : http://%s:%d/ui" % (args.host, args.port), flush=True)
     print("  Endpoint : POST /v1/audio/speech", flush=True)
-    print("  Streaming: %s (chunk_size=%d)" % ("on" if args.stream else "off (send stream:true per request)", args.stream_chunk_size), flush=True)
+    print(
+        "  Streaming: %s (chunk_size=%d; use Web UI to switch, or --stream/--no-stream)"
+        % ("on" if backend.streaming_default else "off", backend.stream_chunk_size),
+        flush=True,
+    )
     print("  Voices   : %s" % ", ".join(backend.profiles().get("voices", {}).keys()), flush=True)
     print("  Health   : GET /health", flush=True)
     print("Press Ctrl+C to stop.", flush=True)

@@ -25,6 +25,6 @@ echo First startup compiles Triton kernels and captures CUDA graphs; it may take
 echo Keep this window open while using the service. Press Ctrl+C to stop.
 echo.
 
-".venv\Scripts\python.exe" "server.py" --port 8010 --device cuda:0 --dtype bfloat16 --stream --stream-chunk-size 4 %*
+".venv\Scripts\python.exe" "server.py" --port 8010 --device cuda:0 --dtype bfloat16 %*
 
 pause

@@ -42,6 +42,7 @@
 - OpenAI 兼容接口，可直接给 LunaTranslator 的“大模型通用接口”使用
 - 内置声线管理 Web UI（`http://127.0.0.1:8010/ui`）：新增、编辑、删除、设为默认、试听
 - Web UI 可填写 LunaTranslator 目录，一键写入 API、模型、声音列表和语速等 TTS 配置（自动备份）
+- Web UI 右上角可切换流式/非流式响应，选择保存到 `settings.json` 并立即生效
 - `voices.json` 保存 12 个示例声线；`instruct` 即 VoiceDesign 描述，修改后无需重启
 - 支持 Luna 的语速滑块（服务端用 librosa 做 0.5～2.0 倍保持音高的时间拉伸）
 - 只绑定 `127.0.0.1`，无 API Key、无外部上传
@@ -175,15 +176,20 @@ modelscope download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --local-dir models\Qwen
 
 ### 流式输出
 
-`start.bat` 默认以 `--stream --stream-chunk-size 4` 启动，`/v1/audio/speech` 会使用
+服务默认开启流式（`streaming=true`、`chunk_size=4`），`/v1/audio/speech` 会使用
 `Transfer-Encoding: chunked` 返回没有固定长度的 WAV 流。LunaTranslator 的
 `chatgpttts` 客户端本来就以 `stream=True` 请求，并通过 BASS 的流式接口播放，
 因此不需要修改 Luna。
 
+Web UI 右上角的 **流式传输 / 非流式传输** 开关可以实时切换并写入
+`settings.json`，无需重启服务，下次启动也会保持。也可以临时用
+`--stream` / `--no-stream` / `--stream-chunk-size 8` 覆盖本次启动；请求体传
+`"stream": false` 仍可只关闭单次请求的流式。
+
 实测（RTX 5090 D、低温柔性参数）：第一块音频约在 **0.20 秒**到达，而整段完整生成
 原来约需 0.90 秒；代价是分块解码会让整段完成时间略长（约 1.3～1.4 秒）。流式下
 `chunk_size` 越小首声越快，默认 4；可用 `--stream-chunk-size 8` 在首声与总耗时之间
-取平衡。若不需要流式，去掉启动参数 `--stream` 即可，或请求体传 `"stream": false`。
+取平衡。
 
 注意：
 
@@ -255,6 +261,8 @@ http://127.0.0.1:8010/ui
 - `GET /api/voices`：读取完整声线配置
 - `POST /api/voices`：JSON `{"name": "...", "instruct": "...", "set_default": false, "original_name": "..."}`，新增、更新或重命名（`original_name` 可选）
 - `DELETE /api/voices?name=...`：删除声线
+- `GET /api/settings`：读取流式模式和 `stream_chunk_size`
+- `POST /api/settings`：JSON `{"streaming": true|false}`（可选 `stream_chunk_size`），保存响应模式
 
 服务会拒绝空名称、含 `|` 或换行的名称、空描述，以及删除最后一个声线；删除默认声线时会自动切换到剩余的第一个声线。流式服务的浏览器根路径 `/` 会跳转到 `/ui`，API 客户端仍可使用 `/health`、`/v1/...`。
 
@@ -296,7 +304,7 @@ http://127.0.0.1:8010/ui
 
 ## English summary
 
-This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses `faster-qwen3-tts` for CUDA Graph capture plus `qwen3-tts-triton` for Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend. The default launcher uses chunked WAV streaming; Luna's BASS player starts playback after the first chunk. A built-in web UI at `/ui` lets you manage voices without editing JSON by hand and can automatically configure LunaTranslator's TTS engine, API URL, voice list, and speech rate from its installation directory.
+This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses `faster-qwen3-tts` for CUDA Graph capture plus `qwen3-tts-triton` for Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend. The default launcher uses chunked WAV streaming; Luna's BASS player starts playback after the first chunk. A built-in web UI at `/ui` lets you manage voices without editing JSON by hand and can automatically configure LunaTranslator's TTS engine, API URL, voice list, and speech rate from its installation directory. A top-bar switch toggles streaming versus buffered responses and persists the choice in `settings.json`.
 
 Models, Python environments, and third-party binaries are not bundled. See the Chinese sections above for installation, API, and limitations.
 
