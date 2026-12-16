@@ -2,13 +2,13 @@
 
 在 **Windows 11 原生环境**里加速 **Qwen3-TTS 1.7B VoiceDesign**，不需要 WSL2。
 
-把 `faster-qwen3-tts` 的 CUDA Graph 和 `qwen3-tts-triton` 的 Triton kernel fusion 组合起来，提供 OpenAI 兼容的 TTS 接口，并保留 12 个示例声线。
+通过 CUDA Graph 解码捕获和 Triton kernel fusion 加速，提供 OpenAI 兼容的 TTS 接口，并保留 12 个示例声线。
 
 > The upstream `qwen3-tts-triton` project was only verified on Linux/WSL2. This repository shows that the same CUDA Graph + Triton combination works on **native Windows 11**, with pinned versions and a tested setup.
 
 ## 实测结果
 
-测试环境：Windows 11、RTX 5090 D（32 GB）、Python 3.12、`torch 2.9.1+cu128`、Triton 3.5.1、`faster-qwen3-tts 0.2.6`、`qwen3-tts-triton 0.3.0`；模型为 `Qwen3-TTS-12Hz-1.7B-VoiceDesign`，低温采样。
+测试环境：Windows 11、RTX 5090 D（32 GB）、Python 3.12、`torch 2.9.1+cu128`、Triton 3.5.1、`qwen3-tts-triton 0.3.0`；模型为 `Qwen3-TTS-12Hz-1.7B-VoiceDesign`，低温采样。
 
 | 后端 | 音频时长 | 生成耗时 | RTF（音频秒 / 耗时秒） |
 |---|---:|---:|---:|
@@ -275,10 +275,8 @@ http://127.0.0.1:8010/ui
   - `triton-windows` 是 Windows 社区支持分支，不是官方 Triton 的 Windows 发行版；
   - `qwen3-tts-triton` 的作者只验证过 Linux/WSL2；
   - 版本升级可能破坏兼容性，请保持 `requirements-win.txt` 中的版本锁定。
-- 不要把 `faster-qwen3-tts` 升级到 0.5.x：它已切换到 `qwen-tts-hf` + Transformers 5，会和这里的 `qwen-tts 0.1.1` / `transformers 4.57.3` / `qwen3-tts-triton 0.3.0` 组合冲突。
 - 如果安装后 `import triton` 失败，请确认安装的是 `triton-windows`，而不是尝试从 PyPI 安装官方 `triton`。
 - 模型权重不随仓库分发；下载和使用请遵守 Qwen3-TTS 的模型许可。
-- 本项目与阿里通义千问团队、`qwen3-tts-triton` 作者、`faster-qwen3-tts` 作者无隶属关系。
 
 ## 排障
 
@@ -297,14 +295,13 @@ http://127.0.0.1:8010/ui
 
 - [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) — Qwen 团队
 - [qwen3-tts-triton](https://github.com/newgrit1004/qwen3-tts-triton) — Triton kernel fusion 与 Hybrid runner
-- [faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts) — CUDA Graph 推理
 - [triton-windows](https://github.com/triton-lang/triton-windows)
 
 更完整的第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## English summary
 
-This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses `faster-qwen3-tts` for CUDA Graph capture plus `qwen3-tts-triton` for Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend. The default launcher uses chunked WAV streaming; Luna's BASS player starts playback after the first chunk. A built-in web UI at `/ui` lets you manage voices without editing JSON by hand and can automatically configure LunaTranslator's TTS engine, API URL, voice list, and speech rate from its installation directory. A top-bar switch toggles streaming versus buffered responses and persists the choice in `settings.json`.
+This repository makes **Qwen3-TTS 1.7B VoiceDesign** run fast on **native Windows 11** without WSL2. It uses CUDA Graph capture plus Triton kernel fusion, wrapped in a small OpenAI-compatible HTTP TTS server suitable for LunaTranslator. On our RTX 5090 D test machine it reached RTF 3.3–3.5, compared with RTF ~0.42 for the stock `qwen-tts` backend. The default launcher uses chunked WAV streaming; Luna's BASS player starts playback after the first chunk. A built-in web UI at `/ui` lets you manage voices without editing JSON by hand and can automatically configure LunaTranslator's TTS engine, API URL, voice list, and speech rate from its installation directory. A top-bar switch toggles streaming versus buffered responses and persists the choice in `settings.json`.
 
 Models, Python environments, and third-party binaries are not bundled. See the Chinese sections above for installation, API, and limitations.
 
