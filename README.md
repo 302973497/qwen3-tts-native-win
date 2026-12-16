@@ -2,7 +2,7 @@
 
 在 **Windows 11 原生环境**里加速 **Qwen3-TTS 1.7B VoiceDesign**，不需要 WSL2。
 
-通过 CUDA Graph 解码捕获和 Triton kernel fusion 加速，提供 OpenAI 兼容的 TTS 接口，并保留 12 个示例声线。
+通过 CUDA Graph 解码捕获和 Triton kernel fusion 加速，提供 OpenAI 兼容的 TTS 接口，并保留 12 个示例声线。可直接接入 [LunaTranslator](https://github.com/HIllya51/LunaTranslator) 的“大模型通用接口”（[官方文档](https://docs.lunatranslator.org/zh/README.html)）。
 
 > The upstream `qwen3-tts-triton` project was only verified on Linux/WSL2. This repository shows that the same CUDA Graph + Triton combination works on **native Windows 11**, with pinned versions and a tested setup.
 
@@ -138,6 +138,8 @@ modelscope download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --local-dir models\Qwen
 模型目录里自带 `speech_tokenizer`，不需要另外下载 Tokenizer。
 
 ## LunaTranslator 配置
+
+以 [LunaTranslator](https://github.com/HIllya51/LunaTranslator) 12.1.4.10 为例：
 
 1. 先运行 `start.bat`，确认服务地址为 `http://127.0.0.1:8010`（默认已开启流式输出）。
 2. 打开 Luna 的 **语音合成 → 引擎 → 在线 → 大模型通用接口**。
