@@ -172,4 +172,4 @@ Write-Host "Setup complete." -ForegroundColor Green
 Write-Host "Run:"
 Write-Host "  .\start.bat"
 Write-Host "or:"
-Write-Host "  .\.venv\Scripts\python.exe server.py --port 8010"
+Write-Host "  .\.venv\Scripts\python.exe server.py --port 18010"

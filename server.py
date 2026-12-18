@@ -24,7 +24,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(BASE, "models", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
@@ -225,7 +225,7 @@ class TritonBackend:
         self.settings_lock = threading.Lock()
         self.model = None
         self.runner = None
-        self.api_base = "http://127.0.0.1:8010/v1"
+        self.api_base = "http://127.0.0.1:18010/v1"
         self.streaming_default = True
         self.stream_chunk_size = 4
 
@@ -692,7 +692,7 @@ class TritonBackend:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "Qwen3TTS-NativeWin/0.5.0"
+    server_version = "Qwen3TTS-NativeWin/0.6.0"
     backend: TritonBackend | None = None
     streaming_default = False
 
@@ -995,10 +995,34 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": "%s: %s" % (type(e).__name__, e)})
 
 
+def _print_bind_error(host: str, port: int, exc: OSError) -> None:
+    winerror = getattr(exc, "winerror", None)
+    detail = "WinError %s" % winerror if winerror else str(exc)
+    print("", flush=True)
+    print("ERROR: Could not listen on %s:%d (%s)." % (host, port, detail), flush=True)
+    print(
+        "The port is already in use, or Windows/another application "
+        "(Clash, a proxy, or an old TTS instance) has blocked it.",
+        flush=True,
+    )
+    if port < 49152:
+        print(
+            "If the port is inside Windows' dynamic port range, a proxy such as Clash may have grabbed it.",
+            flush=True,
+        )
+    print("Find the process using it:", flush=True)
+    print("    netstat -ano | findstr :%d" % port, flush=True)
+    print("Then close that process, or start on another free port, for example:", flush=True)
+    print(
+        "    .venv\\Scripts\\python.exe server.py --port %d" % (port + 1),
+        flush=True,
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description="OpenAI-compatible Qwen3-TTS VoiceDesign server (Triton + CUDA Graph)")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8010)
+    ap.add_argument("--port", type=int, default=18010)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--voices", default=DEFAULT_VOICES)
     ap.add_argument("--device", default="cuda:0")
@@ -1024,12 +1048,17 @@ def main():
         backend.streaming_default = bool(args.stream)
     if args.stream_chunk_size is not None:
         backend.stream_chunk_size = max(1, min(64, int(args.stream_chunk_size)))
+    try:
+        server = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as exc:
+        _print_bind_error(args.host, args.port, exc)
+        raise SystemExit(1)
+    server.daemon_threads = True
+
     backend.load()
 
     Handler.backend = backend
     Handler.streaming_default = backend.streaming_default
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
     print("", flush=True)
     print("Optimized Qwen3-TTS service is running.", flush=True)
     print("  Engine   : %s" % ENGINE_NAME, flush=True)

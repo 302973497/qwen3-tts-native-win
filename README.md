@@ -60,7 +60,7 @@
 - CUDA Graph 捕获 talker 与 code predictor 解码
 - 真流式音频输出（chunked WAV）；LunaTranslator 客户端可边收边播
 - OpenAI 兼容接口，可直接给 LunaTranslator 的“大模型通用接口”使用
-- 内置声线管理 Web UI（`http://127.0.0.1:8010/ui`）：新增、编辑、删除、设为默认、试听
+- 内置声线管理 Web UI（`http://127.0.0.1:18010/ui`）：新增、编辑、删除、设为默认、试听
 - Web UI 可填写 LunaTranslator 目录，一键写入 API、模型、声音列表和语速等 TTS 配置（自动备份）
 - Web UI 右上角可切换流式/非流式响应，选择保存到 `settings.json` 并立即生效
 - `voices.json` 保存 12 个示例声线；`instruct` 即 VoiceDesign 描述，修改后无需重启
@@ -141,11 +141,11 @@ modelscope download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --local-dir models\Qwen
 
 以 [LunaTranslator](https://github.com/HIllya51/LunaTranslator) 12.1.4.10 为例：
 
-1. 先运行 `start.bat`，确认服务地址为 `http://127.0.0.1:8010`（默认已开启流式输出）。
+1. 先运行 `start.bat`，确认服务地址为 `http://127.0.0.1:18010`（默认已开启流式输出）。
 2. 打开 Luna 的 **语音合成 → 引擎 → 在线 → 大模型通用接口**。
 3. 配置：
 
-   - API 接口地址：`http://127.0.0.1:8010/v1`
+   - API 接口地址：`http://127.0.0.1:18010/v1`
    - API Key：留空
    - model：`qwen3-tts`
    - 支持的声音：在 `voices.json` 里的名称中用 `|` 分隔，例如  
@@ -159,12 +159,12 @@ modelscope download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --local-dir models\Qwen
 
 ### 用 Web UI 自动配置 Luna
 
-在 `http://127.0.0.1:8010/ui` 顶部的 **LunaTranslator 自动配置** 里填写安装目录，例如 `C:\FANYI\LunaTranslator`，点“检查当前配置”，确认后点“自动配置”。已在 **LunaTranslator 12.1.4.10** 的 `userconfig/config.json` 结构上验证。
+在 `http://127.0.0.1:18010/ui` 顶部的 **LunaTranslator 自动配置** 里填写安装目录，例如 `C:\FANYI\LunaTranslator`，点“检查当前配置”，确认后点“自动配置”。已在 **LunaTranslator 12.1.4.10** 的 `userconfig/config.json` 结构上验证。
 
 它会：
 
 - 启用 `大模型通用接口`，关闭其他 TTS 引擎
-- 写入本服务地址（如 `http://127.0.0.1:8010/v1`）、空 API Key、模型 `qwen3-tts`
+- 写入本服务地址（如 `http://127.0.0.1:18010/v1`）、空 API Key、模型 `qwen3-tts`
 - 用当前 `voices.json` 更新 Luna 的支持声音列表
 - 可选地保留 Luna 当前声音，或指定一个新声音
 - 设置语速为 0（正常），打开“只读译文”、关闭“朗读原文”，并开启自动朗读
@@ -295,14 +295,14 @@ wavs, sr = clone.generate_voice_clone(
 sf.write("cloned.wav", wavs[0], sr)
 ```
 
-参考音可以是已有的干净录音，也可以先用 VoiceDesign 生成一条；`ref_text` 要与参考音频逐字对应。`x_vector_only_mode=True` 可以不提供 `ref_text`，但官方说明克隆相似度会下降。运行这段脚本时如果 8010 服务还开着，会额外加载约 4.3 GB 的 Base 权重；显存紧张时先停掉服务。完整示例见官方 [Voice Clone](https://github.com/QwenLM/Qwen3-TTS#voice-clone) 和 [Voice Design then Clone](https://github.com/QwenLM/Qwen3-TTS#voice-design-then-clone)。
+参考音可以是已有的干净录音，也可以先用 VoiceDesign 生成一条；`ref_text` 要与参考音频逐字对应。`x_vector_only_mode=True` 可以不提供 `ref_text`，但官方说明克隆相似度会下降。运行这段脚本时如果 18010 服务还开着，会额外加载约 4.3 GB 的 Base 权重；显存紧张时先停掉服务。完整示例见官方 [Voice Clone](https://github.com/QwenLM/Qwen3-TTS#voice-clone) 和 [Voice Design then Clone](https://github.com/QwenLM/Qwen3-TTS#voice-design-then-clone)。
 
 ## 声线管理 Web UI
 
 服务启动后，用浏览器打开：
 
 ```text
-http://127.0.0.1:8010/ui
+http://127.0.0.1:18010/ui
 ```
 
 ![声线管理 Web UI](docs/ui.png)
@@ -346,8 +346,7 @@ http://127.0.0.1:8010/ui
   `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Python "C:\Path\python.exe"`。
 - **CUDA 显存不足**：关闭其他占用显存的程序，或使用更大的显卡；本服务本身约需 4.3 GB。
 - **模型下载失败**：设置 `HF_ENDPOINT=https://hf-mirror.com`，或使用上面的 ModelScope 命令手动下载。
-- **端口 8010 被占用**：关闭旧 TTS 服务，或运行  
-  `.\.venv\Scripts\python.exe server.py --port 8011` 并在 Luna 中修改端口。
+- **启动报端口被占用（`WinError 10013` / `WinError 10048`）**：默认端口 `18010` 被其他程序占用，或改用自定义端口后该端口落入 Windows 动态端口范围而被 Clash/代理临时占用。服务会在加载模型前直接报错并给出 `netstat` 命令；按提示执行 `netstat -ano | findstr :<端口>` 找到 PID，关闭占用程序，或换一个空闲端口并同步修改 Luna 的 API 地址。
 
 ## 致谢与许可
 
